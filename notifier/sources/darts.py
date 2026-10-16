@@ -92,20 +92,42 @@ def _schedule(key: str, day: str) -> list:
     return []
 
 
+def _norm(x: str) -> str:
+    x = (x or "").lower()
+    for w in ("pdc", "darts", "the"):
+        x = x.replace(w, " ")
+    return " ".join(x.split())
+
+
+# Main PDC events the top players play in (names in the API vary by host city)
+PDC_WORDS = ["european tour", "darts trophy", "darts open", "darts grand prix", "darts championship",
+             "darts masters", "darts matchplay", "grand slam", "world matchplay", "world grand prix",
+             "uk open", "premier league", "world series", "world cup of darts", "world darts",
+             "european championship", "players championship finals", "masters", "baltic sea",
+             "flanders", "poland", "belgian", "german", "dutch", "austrian", "hungarian", "swiss",
+             "czech", "international darts open", "european darts"]
+
+
 def _wanted(ev: dict, active: list[Event], cfg) -> bool:
     t = ev.get("tournament") or {}
-    name = " ".join(x for x in [t.get("name"), (t.get("uniqueTournament") or {}).get("name")] if x).lower()
-    if any(x in name for x in (cfg.get("exclude") or DEFAULT_EXCLUDE)):
+    ut = t.get("uniqueTournament") or {}
+    raw = " ".join(x for x in [t.get("name"), ut.get("name")] if x).lower()
+    category = " ".join(x for x in [(t.get("category") or {}).get("name"),
+                                    (ut.get("category") or {}).get("name")] if x).lower()
+    if any(x in raw for x in (cfg.get("exclude") or DEFAULT_EXCLUDE)):
         return False
-    def norm(x):
-        x = x.lower()
-        for w in ("pdc", "darts", "the"):
-            x = x.replace(w, " ")
-        return " ".join(x.split())
-    name = norm(name)
-    keys = [norm(a.title.split(" - ")[0]) for a in active]
-    keys += [norm(k) for k in (cfg.get("include") or [])]
-    return any(k and k in name for k in keys)
+    # Players Championship floor events (30 a year, not televised) are off unless asked for
+    if "players championship" in raw and "final" not in raw and not cfg.get("include_floor_events"):
+        return False
+    name = _norm(raw)
+    keys = [_norm(a.title.split(" - ")[0]) for a in active] + [_norm(k) for k in (cfg.get("include") or [])]
+    if any(k and k in name for k in keys):
+        return True
+    if not cfg.get("auto_discover", True):
+        return False
+    if "pdc" in category or "pdc" in raw:
+        return True
+    return any(w in raw for w in PDC_WORDS) and "wdf" not in category
 
 
 def _matches(cfg, active: list[Event], today) -> list[Event]:
@@ -134,7 +156,8 @@ def _matches(cfg, active: list[Event], today) -> list[Event]:
             competition=(t.get("uniqueTournament") or {}).get("name") or t.get("name") or "PDC",
             detail=" · ".join(x for x in [rnd, score] if x),
             url="https://www.pdc.tv/",
-            tags=["match", f"sap:{ev.get('id')}", f"round:{rnd}"]
+            tags=["match", f"sap:{ev.get('id')}", f"round:{rnd}",
+                  f"dt:{(t.get('uniqueTournament') or {}).get('name') or t.get('name') or 'PDC'}"]
                  + (["finished", f"score:{(ev.get('homeScore') or {}).get('display')}-"
                                  f"{(ev.get('awayScore') or {}).get('display')}"] if status == "finished" else []),
         ))
@@ -142,31 +165,58 @@ def _matches(cfg, active: list[Event], today) -> list[Event]:
 
 
 def fetch(cfg) -> list[Event]:
+    """Calendar events + today's PDC match-ups.
+
+    The calendar (data/darts.yaml) only lists majors, so every day the API is
+    also checked for any other PDC event (European Tour etc.). To stay inside
+    SportsAPI Pro's 100 requests/day: every `discovery_minutes` (default 3 h)
+    on quiet days, every `refresh_minutes` (default 30) once PDC darts is on.
+    """
     calendar = _calendar(cfg)
-    today = datetime.now(timezone.utc).date()
+    now = datetime.now(timezone.utc)
+    today = now.date()
     active = _active_today(calendar, today)
-    if not active:
-        return calendar                    # no PDC event today: no API calls
-    # Runs are every 10 min but SportsAPI Pro's free plan is 100 requests/day,
-    # so match-ups are re-fetched at most every `refresh_minutes` and cached.
     cache = Path(__file__).resolve().parents[2] / "state" / "darts_matches.json"
-    every = timedelta(minutes=cfg.get("refresh_minutes", 30))
     try:
         saved = json.loads(cache.read_text(encoding="utf-8"))
-        if saved.get("day") == today.isoformat() and \
-                datetime.now(timezone.utc) - datetime.fromisoformat(saved["at"]) < every:
-            return calendar + [Event.from_dict(d) for d in saved["events"]]
+        if saved.get("day") == today.isoformat():
+            busy = active or saved.get("events")
+            every = timedelta(minutes=cfg.get("refresh_minutes", 30) if busy
+                              else cfg.get("discovery_minutes", 180))
+            if now - datetime.fromisoformat(saved["at"]) < every:
+                return calendar + [Event.from_dict(d) for d in saved["events"]]
     except (FileNotFoundError, ValueError, KeyError):
         pass
+    if not get_secret("SPORTSAPIPRO_KEY"):
+        return calendar
     try:
-        matches = _matches(cfg, active, today)
+        found = _matches(cfg, active, today)
     except Exception as exc:               # match-ups are a bonus; keep the calendar
         log.warning("darts match-ups failed: %s", str(exc).split("?")[0][:150])
         return calendar
+    # Events not in the calendar (e.g. European Tour) get an entry of their own
+    known = {_norm(a.title.split(" - ")[0]) for a in active}
+    extra = {}
+    for m in found:
+        name = _tag(m, "dt:")
+        if name and _norm(name) not in known and name not in extra:
+            extra[name] = Event(
+                id=f"darts-auto-{today.isoformat()}-{_norm(name).replace(' ', '-')}",
+                sport="darts", title=name, start=datetime.combine(today, time(12), tzinfo=timezone.utc),
+                end=datetime.combine(today, time(21, 30), tzinfo=timezone.utc),
+                competition="PDC", url="https://www.pdc.tv/", all_day=True, tags=["auto"])
+    if found:
+        log.info("Darts today: %d matches (%s)", len(found),
+                 ", ".join(sorted({_tag(m, 'dt:') for m in found})))
+    events = list(extra.values()) + found
     try:
         cache.parent.mkdir(exist_ok=True)
-        cache.write_text(json.dumps({"day": today.isoformat(), "at": datetime.now(timezone.utc).isoformat(),
-                                     "events": [e.to_dict() for e in matches]}), encoding="utf-8")
+        cache.write_text(json.dumps({"day": today.isoformat(), "at": now.isoformat(),
+                                     "events": [e.to_dict() for e in events]}), encoding="utf-8")
     except OSError:
         pass
-    return calendar + matches
+    return calendar + events
+
+
+def _tag(e: Event, prefix: str) -> str:
+    return next((t[len(prefix):] for t in e.tags if t.startswith(prefix)), "")

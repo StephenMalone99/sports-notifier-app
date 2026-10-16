@@ -125,10 +125,37 @@ def fetch(cfg) -> list[Event]:
         try:
             extra = [ev for ev in _fav_matches(headers, cfg, favs) if ev.id not in seen]
             events.extend(extra)
+            seen.update(ev.id for ev in extra)
             log.info("CS2 favourite-team matches found: %d",
                      sum(1 for ev in events if "fav" in ev.tags and "match" in ev.tags))
         except Exception as exc:
             log.warning("CS2 favourite lookup failed: %s", str(exc).split("?")[0][:200])
+
+        # Every match at an event one of your teams is playing in ("favevent")
+        if cfg.get("all_matches_at_fav_events", True):
+            fav_series = {}
+            for ev in events:
+                sid = next((t[6:] for t in ev.tags if t.startswith("serie-")), "")
+                if sid and sid != "None" and "fav" in ev.tags:
+                    fav_series.setdefault(sid, ev.title if ev.all_day else ev.competition)
+            missing = {int(sid): name for sid, name in fav_series.items()
+                       if sid.isdigit() and int(sid) not in serie_ids}
+            if missing:
+                try:
+                    for ev in _matches(headers, missing, cfg, favs):
+                        if ev.id not in seen:
+                            seen.add(ev.id)
+                            events.append(ev)
+                except Exception as exc:
+                    log.warning("CS2 event matches lookup failed: %s", str(exc).split("?")[0][:200])
+            n = 0
+            for ev in events:
+                if "match" in ev.tags and f"serie-{next((t[6:] for t in ev.tags if t.startswith('serie-')), '')}" \
+                        in {f"serie-{x}" for x in fav_series} and "favevent" not in ev.tags:
+                    ev.tags.append("favevent")
+                    n += 1
+            log.info("CS2 matches at your teams' events: %d (%s)", n,
+                     ", ".join(sorted(set(fav_series.values())))[:200])
     return events
 
 

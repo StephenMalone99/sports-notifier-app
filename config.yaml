@@ -22,6 +22,7 @@ cs2:
     Vitality: [Team Vitality]
     Team Falcons: [Falcons]
   remind_minutes_before: 60    # ping this long before a favourite team plays
+  all_matches_at_fav_events: true   # also reminders + results for every match at an event your teams are in
   live_alerts: true            # "Live now" / "Running late" pings for favourite-team matches
   late_after_minutes: 10       # say "running late" once a match is this far past its start time
   match_days_ahead: 7          # how far ahead to list matches in tracked events
@@ -39,11 +40,16 @@ liverpool:
 
 darts:
   # Match-ups come from SportsAPI Pro on PDC event days (free plan: 100 requests/day).
-  # Matches are kept when the tournament name matches today's event in data/darts.yaml
-  # or a name below; names in exclude are always skipped.
+  # Matches are kept for events in data/darts.yaml, any other main PDC event
+  # (auto_discover), or a name below; names in exclude are always skipped.
   include: []
   exclude: [modus, challenge tour, development tour, women, youth, wdf, super series]
-  refresh_minutes: 30          # how often to re-fetch match-ups on event days (saves API requests)
+  auto_discover: true          # also pick up PDC events not in data/darts.yaml (European Tour etc.)
+  include_floor_events: false  # Players Championship floor events (not televised)
+  session_alerts: true         # heads-up before each afternoon/evening session
+  remind_minutes_before: 30
+  refresh_minutes: 30          # how often to re-fetch match-ups on darts days (saves API requests)
+  discovery_minutes: 180       # how often to check for darts on quiet days
   stats: true                  # add averages, 180s and checkout % to darts results
   results_players:             # darts results for these players (plus every semi-final and final)
     - Luke Littler

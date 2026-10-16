@@ -131,8 +131,8 @@ def _maps(m, ids_to_name) -> str:
     return " · ".join(out)
 
 
-def _cs2_alert(m, favs, events=(), now=None, tz=None):
-    """Alert for a finished match involving a favourite, else None."""
+def _cs2_alert(m, favs, events=(), now=None, tz=None, force=False):
+    """Alert for a finished match involving a favourite (or any match when force), else None."""
     if m.get("status") != "finished":
         return None
     teams = [((o or {}).get("opponent") or {}) for o in (m.get("opponents") or [])]
@@ -146,7 +146,7 @@ def _cs2_alert(m, favs, events=(), now=None, tz=None):
         return None
 
     mine = [fav_name(t) for t in teams]
-    if not any(mine):
+    if not any(mine) and not force:
         return None
     score = {r_.get("team_id"): r_.get("score", 0) for r_ in (m.get("results") or [])}
     a, b = teams
@@ -159,7 +159,8 @@ def _cs2_alert(m, favs, events=(), now=None, tz=None):
         title, won = f"{nb} beat {na} {dash(sb, sa)}", mine[1]
     else:
         title, won = f"{na} {dash(sa, sb)} {nb}", None
-    emoji = "white_check_mark" if won else ("x" if winner_id else "video_game")
+    emoji = ("white_check_mark" if won else "x" if winner_id else "video_game") if any(mine) \
+        else "video_game"
 
     league = (m.get("league") or {}).get("name", "")
     serie = (m.get("serie") or {}).get("full_name", "")
@@ -182,7 +183,7 @@ def _cs2_alert(m, favs, events=(), now=None, tz=None):
     )
 
 
-def cs2(cfg, now, favs: dict, window_hours=6, watch_ids=(), events=(), tz=None) -> list:
+def cs2(cfg, now, favs: dict, window_hours=6, watch_ids=(), events=(), tz=None, series=()) -> list:
     """Favourite-team results.
 
     1) Every favourite match we reminded about (watch_ids) is looked up by id
@@ -196,8 +197,11 @@ def cs2(cfg, now, favs: dict, window_hours=6, watch_ids=(), events=(), tz=None) 
     headers = {"Authorization": f"Bearer {token}"}
     out, seen = [], set()
 
-    def add(m):
-        alert = _cs2_alert(m, favs, events, now, tz)
+    series = {str(x) for x in series}
+
+    def add(m, force=False):
+        force = force or str(m.get("serie_id")) in series     # any match at your teams' events
+        alert = _cs2_alert(m, favs, events, now, tz, force=force)
         if alert and alert.key not in seen:
             out.append(alert)
             seen.add(alert.key)
@@ -221,7 +225,7 @@ def cs2(cfg, now, favs: dict, window_hours=6, watch_ids=(), events=(), tz=None) 
             names = " vs ".join(((o or {}).get("opponent") or {}).get("name", "?")
                                 for o in m.get("opponents") or [])
             log.info("CS2 watched match %s (%s): %s", mid, names, m.get("status"))
-            add(m)
+            add(m, force=True)
 
     since = now - timedelta(hours=window_hours)
     fmt = "%Y-%m-%dT%H:%M:%SZ"

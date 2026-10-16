@@ -130,7 +130,12 @@ def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) 
             bo = _tag(e, "bo:")
             lines.append(f"{t(e)}  {vs(e.title)}" + (f" · Bo{bo}" if bo else ""))
         if events_on:
-            lines.append("On: " + ", ".join(f"{short_comp(e.title)} ({_day_of(e, day, tz)})"
+            def count(ev):
+                sid = _tag(ev, "serie-")
+                n = sum(1 for m in events if "match" in m.tags and _tag(m, "serie-") == sid
+                        and m.start.astimezone(tz).date() == day)
+                return f" · {n} matches" if n else ""
+            lines.append("On: " + ", ".join(f"{short_comp(e.title)} ({_day_of(e, day, tz)}){count(e)}"
                                             for e in events_on[:3]))
         sections.append(lines)
 
@@ -224,7 +229,7 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
     # 1b) Favourite CS2 team reminders
     lead = timedelta(minutes=cfg.get("cs2", {}).get("remind_minutes_before", 60))
     for e in events:
-        if not ("fav" in e.tags and "match" in e.tags):
+        if "match" not in e.tags or not ("fav" in e.tags or "favevent" in e.tags):
             continue
         if f"fav-{e.id}" not in state and now < e.start <= now + lead + SLACK:
             form = [f"{name} {f}" for tid, name in _tids(e) if (f := enrich.cs2_form(tid))]
@@ -232,7 +237,9 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
                 key=f"fav-{e.id}",
                 title=f"{e.title} · {e.start.astimezone(tz):%H:%M}",
                 lines=[_cs2_context(e), "Form: " + " · ".join(form) if form else ""],
-                emoji="video_game", click=e.url, priority=HIGH, actions=_cs2_actions(e),
+                emoji="video_game", click=e.url,
+                priority=HIGH if "fav" in e.tags else NORMAL,      # your teams buzz, others don't
+                actions=_cs2_actions(e),
             ), state, sent, now)
 
     # 1c) F1 session reminders
@@ -253,6 +260,9 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
                 actions=[("Live timing", F1_TIMING)],
             ), state, sent, now)
 
+    # 1c2) Darts: a heads-up before each session (afternoon / evening) of a PDC event
+    sent += _darts_sessions(cfg, events, state, now, tz)
+
     # 1d) Results (optional)
     rc = cfg.get("results", {})
     if rc.get("enabled", True):
@@ -263,8 +273,11 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
             jobs.append(("liverpool", lambda: results.liverpool(cfg, now, state)))
         if rc.get("cs2_favourites", True):
             watch = _cs2_watch(events, state, now)
+            series = {_tag(e, "serie-") for e in events
+                      if "match" in e.tags and ("fav" in e.tags or "favevent" in e.tags)} - {"", "None"}
             jobs.append(("cs2", lambda: results.cs2(cfg, now, _fav_aliases(cfg.get("cs2", {})),
-                                                    watch_ids=watch, events=events, tz=tz)))
+                                                    watch_ids=watch, events=events, tz=tz,
+                                                    series=series)))
         if rc.get("f1", True):
             jobs.append(("f1", lambda: results.f1(cfg, now, tz, events=events)))
         if rc.get("darts", True):
@@ -423,6 +436,49 @@ def _cs2_actions(e: Event) -> list:
         acts.append(("Watch", e.url))
     acts.append(("HLTV", "https://www.hltv.org/matches"))
     return acts
+
+
+PDC = "https://www.pdc.tv/"
+
+
+def _darts_sessions(cfg, events, state, now, tz) -> list:
+    """'Hungarian Darts Trophy · Evening session · 19:00' with the round, number of
+    matches and your players' match-ups, ~30 min before each session starts."""
+    dc = cfg.get("darts", {})
+    if not dc.get("session_alerts", True):
+        return []
+    lead = timedelta(minutes=dc.get("remind_minutes_before", 30))
+    players = [p.split()[-1].lower() for p in dc.get("results_players", [])]
+    by_event = {}
+    for m in sorted((e for e in events if e.sport == "darts" and "match" in e.tags), key=lambda e: e.start):
+        by_event.setdefault(_tag(m, "dt:") or m.competition, []).append(m)
+    sent = []
+    for name, ms in by_event.items():
+        sessions = []                      # a gap of 2h+ between matches starts a new session
+        for m in ms:
+            if sessions and m.start - sessions[-1][-1].start <= timedelta(hours=2):
+                sessions[-1].append(m)
+            else:
+                sessions.append([m])
+        for sess in sessions:
+            first = sess[0].start
+            key = f"dsess-{name.lower().replace(' ', '-')}-{first:%Y%m%dT%H%M}"
+            if key in state or not (now < first <= now + lead + SLACK):
+                continue
+            local = first.astimezone(tz)
+            label = "Afternoon session" if local.hour < 17 else "Evening session"
+            rounds = list(dict.fromkeys(short_round(_tag(m, "round:")) for m in sess if _tag(m, "round:")))
+            mine = [m for m in sess if any(p in m.title.lower() for p in players)]
+            picks = " · ".join(
+                f"{' v '.join(surname(x) for x in m.title.split(' vs '))} {m.start.astimezone(tz):%H:%M}"
+                for m in mine[:3])
+            send(cfg, Alert(
+                key=key, title=f"{short_comp(name)} · {label} · {local:%H:%M}",
+                lines=[join(" / ".join(rounds), f"{len(sess)} matches"),
+                       f"Your players: {picks}" if picks else ""],
+                emoji="dart", click=PDC, priority=HIGH if mine else NORMAL, actions=[("PDC", PDC)],
+            ), state, sent, now)
+    return sent
 
 
 def _cs2_watch(events, state, now) -> list[str]:
