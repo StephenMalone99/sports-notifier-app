@@ -86,6 +86,7 @@ results:                       # score alerts after games - set enabled: false f
 notifications:
   daily_digest_time: "07:30"   # morning summary of today's events (local time)
   max_gap_minutes: 35          # warn if no check has run for this long (timer problem)
+  schedule_hours: 12           # reminders are handed to ntfy this far ahead, so they land on time
   new_events: true             # ping when a new CS2 / Rocket League event is announced
   time_changes: true           # ping when your matches/sessions are delayed, moved or postponed
   time_change_minutes: 15      # ignore smaller shifts
@@ -98,3 +99,4 @@ dashboard:
 
 ask:                           # send "today", "week", "results"... to <your topic>-ask in ntfy
   enabled: true
+  buttons: true                # "Week" / "Results" tap buttons on the morning summary and replies

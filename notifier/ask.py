@@ -176,7 +176,10 @@ def handle(cfg, events, state, now, tz, push) -> list:
         word = (m.get("message") or "").strip().lower().split(" ")[0] if m.get("message") else ""
         cmd = COMMANDS.get(word, "unknown")
         title, body = answer(cmd, cfg, events, now, tz)
-        if push(cfg, title, body, tags="speech_balloon", priority="default"):
+        from .notify import ask_buttons
+        more = [c for c in ("today", "week", "results") if c != cmd]
+        if push(cfg, title, body, tags="speech_balloon", priority="default",
+                actions=ask_buttons(cfg, *more)):
             sent.append(f"ask-{m.get('id')}")
     if msgs:
         state["ask-since"] = f"{msgs[-1]['id']}|{now.isoformat()}"

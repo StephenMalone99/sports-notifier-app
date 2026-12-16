@@ -10,6 +10,7 @@ Already-sent alerts are remembered in state/sent.json so nothing repeats.
 """
 import json
 import logging
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -47,27 +48,62 @@ def _save_state(state: dict):
 PRIORITY = {"min": 1, "low": 2, "default": 3, "high": 4, "max": 5, "urgent": 5}
 
 
+def _seq(key: str) -> str:
+    """ntfy sequence ids: letters, digits, - and _ only, max 64 chars."""
+    return re.sub(r"[^A-Za-z0-9_-]", "-", key)[:64]
+
+
+def _action(a):
+    """(label, url) -> a view button; a dict is passed through (e.g. an http button)."""
+    if isinstance(a, dict):
+        return a
+    label, url = a
+    return {"action": "view", "label": label, "url": url, "clear": False} if url else None
+
+
 def push(cfg, title: str, body: str, tags: str = "", click: str = "", priority: str = "default",
-         actions=None):
-    """Publish one notification. Uses ntfy's JSON API so titles keep every character
-    (en dashes, accents) and tap buttons are sent cleanly."""
+         actions=None, seq: str = None, at: datetime = None):
+    """Publish one notification.
+
+    Normally uses ntfy's JSON API. With `at` (deliver later) and/or `seq` (a
+    sequence id), uses ntfy's URL form instead: POST /<topic>/<seq>?title=...&at=...
+    - the only form where publishing again with the same seq REPLACES a scheduled
+    message (tested on ntfy.sh 16 Dec 2026; the JSON form ignored it)."""
     topic = get_secret("NTFY_TOPIC")
     if not topic:
         log.warning("NTFY_TOPIC not set — would have sent: %s", title)
         return False
     server = cfg.get("notifications", {}).get("ntfy_server", "https://ntfy.sh").rstrip("/")
-    msg = {"topic": topic, "title": title, "message": body or " ",
-           "priority": PRIORITY.get(priority, 3)}
-    if tags:
-        msg["tags"] = [t for t in tags.split(",") if t]
-    if click:
-        msg["click"] = click
-    if actions:
-        msg["actions"] = [{"action": "view", "label": label, "url": url, "clear": False}
-                          for label, url in actions if url][:3]
+    acts = [x for x in (_action(a) for a in (actions or [])) if x][:3]
+    if seq or at:
+        params = {"title": title, "priority": str(PRIORITY.get(priority, 3))}
+        if tags:
+            params["tags"] = tags
+        if click:
+            params["click"] = click
+        if at:
+            params["at"] = str(int(at.timestamp()))
+        if acts:   # ntfy's short button format: "view, Label, url; http, Label, url, method=POST, body=x"
+            params["actions"] = "; ".join(
+                f"{a['action']}, {a['label']}, {a['url']}"
+                + (f", method={a['method']}" if a.get("method") else "")
+                + (f", body={a['body']}" if a.get("body") else "")
+                for a in acts)
+        url, kw = f"{server}/{topic}/{_seq(seq or title)}", {"params": params,
+                                                          "data": (body or " ").encode("utf-8")}
+    else:
+        msg = {"topic": topic, "title": title, "message": body or " ",
+               "priority": PRIORITY.get(priority, 3)}
+        if tags:
+            msg["tags"] = [t for t in tags.split(",") if t]
+        if click:
+            msg["click"] = click
+        if acts:
+            msg["actions"] = acts
+        url, kw = server, {"json": msg}
     for attempt in range(3):   # ntfy.sh occasionally drops a connection - retry before giving up
         try:
-            r = requests.post(server, json=msg, timeout=20)
+            r = requests.post(url, timeout=20, **kw)
             r.raise_for_status()
             return True
         except requests.RequestException as exc:
@@ -76,6 +112,59 @@ def push(cfg, title: str, body: str, tags: str = "", click: str = "", priority: 
             if attempt < 2:
                 time.sleep(10)
     return False   # not marked as sent, so the next run tries again
+
+
+def cancel(cfg, key: str) -> bool:
+    """Cancel a scheduled (not yet delivered) notification."""
+    topic = get_secret("NTFY_TOPIC")
+    server = cfg.get("notifications", {}).get("ntfy_server", "https://ntfy.sh").rstrip("/")
+    try:
+        return requests.delete(f"{server}/{topic}/{_seq(key)}", timeout=20).ok if topic else False
+    except requests.RequestException:
+        return False
+
+
+def remind(cfg, key, title, start, lead, build, state, sent, now) -> None:
+    """Reminder `lead` before `start`, handed to ntfy in advance so it lands on time.
+
+    * up to `schedule_hours` ahead: scheduled on ntfy for exactly start - lead
+      (if the time or matchup changes, it's re-published with the same id, which
+      replaces the pending one - no duplicate)
+    * once that time has passed, ntfy has delivered it: just marked as sent
+    * not scheduled in time (new match, outage): sent immediately, as before
+    `build()` makes the Alert - only called when something is actually sent."""
+    if key in state:
+        return
+    remind_at = start - lead
+    sk = f"sched-{key}"
+    fingerprint = f"{remind_at.isoformat()}~{title}".replace("|", "/")
+    prev = state.get(sk, "").rsplit("|", 1)[0]
+    prev_at = datetime.fromisoformat(prev.split("~")[0]) if "~" in prev else None
+    horizon = timedelta(hours=cfg.get("notifications", {}).get("schedule_hours", 12))
+
+    if remind_at > now:                                   # still ahead: (re)schedule it
+        if remind_at <= now + horizon and prev != fingerprint:
+            a = build()
+            if push(cfg, a.title, a.body, tags=a.emoji, click=a.click, priority=a.priority,
+                    actions=a.actions, seq=key, at=remind_at):
+                state[sk] = f"{fingerprint}|{now.isoformat()}"
+                log.info("Scheduled %s for %s", key, remind_at.strftime("%a %H:%M UTC"))
+        return
+
+    if not (now < start <= now + lead + SLACK):           # too late to remind
+        return
+    if prev_at and prev_at <= now:                        # ntfy delivered it at prev_at
+        state[key] = prev_at.isoformat()
+        state.pop(sk, None)
+        return
+    if prev_at:                                           # still pending for a later time: replace
+        cancel(cfg, key)
+    a = build()
+    if push(cfg, a.title, a.body, tags=a.emoji, click=a.click, priority=a.priority,
+            actions=a.actions, seq=key):
+        state[key] = now.isoformat()
+        sent.append(key)
+    state.pop(sk, None)
 
 
 def send(cfg, alert: Alert, state: dict, sent: list, now) -> bool:
@@ -94,6 +183,16 @@ def send(cfg, alert: Alert, state: dict, sent: list, now) -> bool:
             except Exception as exc:
                 log.info("recap store skipped: %s", exc)
     return ok
+
+
+def ask_buttons(cfg, *cmds) -> list:
+    """Tap buttons that send a command to your ask topic (e.g. 'Week', 'Results')."""
+    topic = get_secret("NTFY_TOPIC")
+    if not topic or not cfg.get("ask", {}).get("buttons", True):
+        return []
+    server = cfg.get("notifications", {}).get("ntfy_server", "https://ntfy.sh").rstrip("/")
+    return [{"action": "http", "label": c.title(), "url": f"{server}/{topic}-ask",
+             "method": "POST", "body": c, "clear": True} for c in cmds][:3]
 
 
 def _digest_time(cfg) -> tuple[int, int]:
@@ -248,39 +347,40 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
     #     gets a fresh reminder for its new time)
     sent += _changes(cfg, events, state, now, tz)
 
-    # 1b) Favourite CS2 team reminders
+    # 1b) Favourite CS2 team reminders (and every match at their events)
     lead = timedelta(minutes=cfg.get("cs2", {}).get("remind_minutes_before", 60))
     for e in events:
         if "match" not in e.tags or not ("fav" in e.tags or "favevent" in e.tags):
             continue
-        if f"fav-{e.id}" not in state and now < e.start <= now + lead + SLACK:
+
+        def build(e=e):
             form = [f"{name} {f}" for tid, name in _tids(e) if (f := enrich.cs2_form(tid))]
-            send(cfg, Alert(
-                key=f"fav-{e.id}",
-                title=f"{e.title} · {e.start.astimezone(tz):%H:%M}",
+            return Alert(
+                key=f"fav-{e.id}", title=f"{e.title} · {e.start.astimezone(tz):%H:%M}",
                 lines=[_cs2_context(e), "Form: " + " · ".join(form) if form else ""],
                 emoji="video_game", click=e.url,
                 priority=HIGH if "fav" in e.tags else NORMAL,      # your teams buzz, others don't
-                actions=_cs2_actions(e),
-            ), state, sent, now)
+                actions=_cs2_actions(e))
+        remind(cfg, f"fav-{e.id}", e.title, e.start, lead, build, state, sent, now)
 
     # 1c) F1 session reminders
     fc = cfg.get("f1", {})
     lead = timedelta(minutes=fc.get("remind_minutes_before", 60))
-    remind = set(fc.get("remind", ["Qualifying", "Sprint", "Race"]))
+    remind_sessions = set(fc.get("remind", ["Qualifying", "Sprint", "Race"]))
     for e in events:
-        if e.sport != "f1" or _tag(e, "session:") not in remind:
+        if e.sport != "f1" or _tag(e, "session:") not in remind_sessions:
             continue
-        if f"f1-{e.id}" not in state and now < e.start <= now + lead + SLACK:
+
+        def build(e=e):
             rnd = e.competition.replace("F1 ", "").split(" · ")[0]          # "Round 19"
-            send(cfg, Alert(
+            return Alert(
                 key=f"f1-{e.id}",
                 title=f"{short_comp(e.title.split(' - ')[0])} · {_tag(e, 'session:')} · "
                       f"{e.start.astimezone(tz):%H:%M}",
                 lines=[join(e.detail, rnd), f"TV: {_tag(e, 'tv:')}" if _tag(e, "tv:") else ""],
                 emoji="checkered_flag", click=F1_TIMING, priority=HIGH,
-                actions=[("Live timing", F1_TIMING)],
-            ), state, sent, now)
+                actions=[("Live timing", F1_TIMING)])
+        remind(cfg, f"f1-{e.id}", e.title, e.start, lead, build, state, sent, now)
 
     # 1c1) Rocket League: your teams' matches and every final
     rlc = cfg.get("rl", {})
@@ -291,13 +391,14 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
         rnd = _tag(e, "round:")
         if not ("fav" in e.tags or "final" in rnd.lower()):
             continue
-        if f"rl-{e.id}" not in state and now < e.start <= now + lead + SLACK:
+
+        def build(e=e, rnd=rnd):
             bo = _tag(e, "bo:")
-            send(cfg, Alert(
+            return Alert(
                 key=f"rl-{e.id}", title=f"{e.title} · {e.start.astimezone(tz):%H:%M}",
                 lines=[join(short_comp(e.competition), rnd, f"Bo{bo}" if bo else "")],
-                emoji="red_car", click=e.url, priority=HIGH, actions=[("Watch", e.url)],
-            ), state, sent, now)
+                emoji="red_car", click=e.url, priority=HIGH, actions=[("Watch", e.url)])
+        remind(cfg, f"rl-{e.id}", e.title, e.start, lead, build, state, sent, now)
 
     # 1c2) Darts: a heads-up before each session (afternoon / evening) of a PDC event
     sent += _darts_sessions(cfg, events, state, now, tz)
@@ -340,7 +441,8 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
         body = build_digest(events, local.date(), tz,
                             players=cfg.get("darts", {}).get("results_players", []))
         if body:
-            if push(cfg, f"Today · {local:%a %d %b}", body, tags="calendar", priority=LOW):
+            if push(cfg, f"Today · {local:%a %d %b}", body, tags="calendar", priority=LOW,
+                    actions=ask_buttons(cfg, "week", "results")):
                 sent.append(digest_key)
         state[digest_key] = now.isoformat()  # mark done even if nothing was on
 
@@ -360,49 +462,57 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
 
 
 def _liverpool_reminders(cfg, events, state, now, tz) -> list:
-    """Kick-off alert. With line-ups on, each run (every 10 min) checks for the
-    starting XIs from ~75 min before kick-off and sends as soon as they're out -
-    or at 40 min before kick-off without them."""
+    """Kick-off alert with the starting XIs.
+
+    A version without line-ups is scheduled on ntfy for 40 min before kick-off,
+    so it arrives on time even if the runs stop. From ~75 min before, each run
+    checks for line-ups: as soon as they're out, the scheduled one is cancelled
+    and the line-ups version is sent instead."""
     lc = cfg.get("liverpool", {})
-    lead = timedelta(minutes=lc.get("remind_minutes_before", 60))
     want_lineups = lc.get("lineups", True)
+    lead = timedelta(minutes=40 if want_lineups else lc.get("remind_minutes_before", 60))
     sent = []
     for e in events:
         key = f"ko-{e.id}"
         if e.sport != "liverpool" or key in state or "postponed" in e.tags:
             continue
         left = e.start - now
-        if not (timedelta(0) < left <= lead + timedelta(minutes=15)):
-            continue
-        teams = None
-        if want_lineups:
+
+        def build(teams=None, e=e):
+            code, md = _tag(e, "fdcomp:"), _tag(e, "md:")
+            table = enrich.fd_table(code) if code in ("PL", "CL") else {}
+            pos = [table.get(int(x))[0] if x.isdigit() and table.get(int(x)) else None
+                   for x in (_tag(e, "hid:"), _tag(e, "aid:"))]
+            positions = f"{ordinal(pos[0])} v {ordinal(pos[1])}" if all(pos) else ""
+            lines = [join(short_comp(e.competition), f"MD{md}" if md else "", positions)]
+            if teams:
+                lines += [f"{short_team(t)}" + (f" ({f})" if f else "") + ": " + ", ".join(xi)
+                          for t, f, xi in teams[:2]]
+            elif want_lineups:
+                lines.append("Line-ups not out yet")
+            if _tag(e, "tv:"):
+                lines.append(f"TV: {_tag(e, 'tv:')}")
+            return Alert(key=key, title=f"{e.title} · {e.start.astimezone(tz):%H:%M}", lines=lines,
+                         emoji="soccer", click=BBC_LFC, priority=HIGH,
+                         actions=[("Match centre", BBC_LFC)])
+
+        # Line-ups out before the fallback time? Send them now, cancel the fallback.
+        if want_lineups and lead < left <= timedelta(minutes=75):
             from .lineups import fetch_lineups
+            teams = None
             try:
                 teams = fetch_lineups(e, lc.get("sportsapipro_team_id", 44))
             except Exception as exc:
                 log.info("line-ups check failed: %s", str(exc).split("?")[0][:120])
-            if not teams and left > timedelta(minutes=40):
-                print(f"Line-ups not out yet ({int(left.total_seconds() // 60)} min to kick-off) - will check next run")
+            if teams:
+                if f"sched-{key}" in state:
+                    cancel(cfg, key)
+                    state.pop(f"sched-{key}", None)
+                send(cfg, build(teams), state, sent, now)
                 continue
+            print(f"Line-ups not out yet ({int(left.total_seconds() // 60)} min to kick-off) - will check next run")
 
-        # Context: competition · matchday · league positions ("2nd v 1st")
-        code, md = _tag(e, "fdcomp:"), _tag(e, "md:")
-        table = enrich.fd_table(code) if code in ("PL", "CL") else {}
-        pos = [table.get(int(x))[0] if x.isdigit() and table.get(int(x)) else None
-               for x in (_tag(e, "hid:"), _tag(e, "aid:"))]
-        positions = f"{ordinal(pos[0])} v {ordinal(pos[1])}" if all(pos) else ""
-        lines = [join(short_comp(e.competition), f"MD{md}" if md else "", positions)]
-        if teams:
-            lines += [f"{short_team(t)}" + (f" ({f})" if f else "") + ": " + ", ".join(xi)
-                      for t, f, xi in teams[:2]]
-        elif want_lineups:
-            lines.append("Line-ups not out yet")
-        if _tag(e, "tv:"):
-            lines.append(f"TV: {_tag(e, 'tv:')}")
-        send(cfg, Alert(
-            key=key, title=f"{e.title} · {e.start.astimezone(tz):%H:%M}", lines=lines,
-            emoji="soccer", click=BBC_LFC, priority=HIGH, actions=[("Match centre", BBC_LFC)],
-        ), state, sent, now)
+        remind(cfg, key, e.title, e.start, lead, build, state, sent, now)
     return sent
 
 
@@ -534,21 +644,23 @@ def _darts_sessions(cfg, events, state, now, tz) -> list:
         for sess in sessions:
             first = sess[0].start
             key = f"dsess-{name.lower().replace(' ', '-')}-{first:%Y%m%dT%H%M}"
-            if key in state or not (now < first <= now + lead + SLACK):
-                continue
             local = first.astimezone(tz)
             label = "Afternoon session" if local.hour < 17 else "Evening session"
-            rounds = list(dict.fromkeys(short_round(_tag(m, "round:")) for m in sess if _tag(m, "round:")))
-            mine = [m for m in sess if any(p in m.title.lower() for p in players)]
-            picks = " · ".join(
-                f"{' v '.join(surname(x) for x in m.title.split(' vs '))} {m.start.astimezone(tz):%H:%M}"
-                for m in mine[:3])
-            send(cfg, Alert(
-                key=key, title=f"{short_comp(name)} · {label} · {local:%H:%M}",
-                lines=[join(" / ".join(rounds), f"{len(sess)} matches"),
-                       f"Your players: {picks}" if picks else ""],
-                emoji="dart", click=PDC, priority=HIGH if mine else NORMAL, actions=[("PDC", PDC)],
-            ), state, sent, now)
+            title = f"{short_comp(name)} · {label} · {local:%H:%M}"
+
+            def build(sess=sess, key=key, title=title):
+                rounds = list(dict.fromkeys(short_round(_tag(m, "round:")) for m in sess if _tag(m, "round:")))
+                mine = [m for m in sess if any(p in m.title.lower() for p in players)]
+                picks = " · ".join(
+                    f"{' v '.join(surname(x) for x in m.title.split(' vs '))} {m.start.astimezone(tz):%H:%M}"
+                    for m in mine[:3])
+                return Alert(
+                    key=key, title=title,
+                    lines=[join(" / ".join(rounds), f"{len(sess)} matches"),
+                           f"Your players: {picks}" if picks else ""],
+                    emoji="dart", click=PDC, priority=HIGH if mine else NORMAL, actions=[("PDC", PDC)])
+            # the title lists the players, so a changed order of play re-publishes it
+            remind(cfg, key, title + "".join(m.title for m in sess), first, lead, build, state, sent, now)
     return sent
 
 
@@ -624,7 +736,11 @@ def _changes(cfg, events, state, now, tz) -> list:
             for prefix in ("ko-", "fav-", "f1-"):
                 state.pop(f"{prefix}{e.id}", None)
         else:
-            state.setdefault(f"fav-{e.id}" if e.sport == "cs2" else f"f1-{e.id}", now.isoformat())
+            k = f"fav-{e.id}" if e.sport == "cs2" else f"f1-{e.id}"
+            if f"sched-{k}" in state and k not in state:
+                cancel(cfg, k)                       # don't let the old-time reminder fire
+                state.pop(f"sched-{k}", None)
+            state.setdefault(k, now.isoformat())
     return sent
 
 
