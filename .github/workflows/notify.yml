@@ -58,3 +58,21 @@ jobs:
         with:
           path: state
           key: sent-${{ github.run_id }}
+
+  # GitHub switches off scheduled workflows after 60 days without a commit.
+  # Once a day this re-enables the workflow through the API, which restarts
+  # that 60-day clock - so it never needs re-enabling by hand.
+  keepalive:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      actions: write            # only this tiny job can do this; the main job stays read-only
+    steps:
+      - name: Restart the 60-day inactivity clock (once a day)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "$(date -u +%H)" != "03" ]; then echo "Not 03:xx UTC - skipping"; exit 0; fi
+          gh api -X PUT "repos/${{ github.repository }}/actions/workflows/notify.yml/enable"
+          echo "Workflow re-enabled; inactivity clock restarted."

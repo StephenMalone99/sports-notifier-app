@@ -482,3 +482,54 @@ def darts(cfg, now, events, window_hours=6) -> list:
             emoji="dart", click=e.url, actions=[("PDC", e.url)] if e.url else [],
         ))
     return out
+
+
+# ---------- Rocket League: finals and your teams ----------
+def rl(cfg, now, events, window_hours=8) -> list:
+    """Results of RL finals (champions!) and your teams' matches at tracked events."""
+    token = get_secret("PANDASCORE_TOKEN")
+    series = {next((t[6:] for t in e.tags if t.startswith("serie-")), "") for e in events
+              if e.sport == "rl" and e.all_day} - {""}
+    if not token or not series:
+        return []
+    favs = {str(a).lower() for d, al in ((cfg.get("rl") or {}).get("favourite_teams") or {}).items()
+            for a in [d] + list(al or [])}
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    r = requests.get("https://api.pandascore.co/rl/matches/past", timeout=20,
+                     headers={"Authorization": f"Bearer {token}"},
+                     params={"filter[serie_id]": ",".join(series), "sort": "-begin_at", "per_page": 50,
+                             "range[begin_at]": f"{(now - timedelta(hours=window_hours)).strftime(fmt)},"
+                                                f"{now.strftime(fmt)}"})
+    r.raise_for_status()
+    out = []
+    for m in r.json():
+        if m.get("status") != "finished":
+            continue
+        teams = [((o or {}).get("opponent") or {}) for o in (m.get("opponents") or [])]
+        if len(teams) != 2:
+            continue
+        rnd = (m.get("name") or "").split(":")[0].strip() if ":" in (m.get("name") or "") else ""
+        mine = any((t.get("name") or "").lower() in favs for t in teams)
+        if not (mine or "final" in rnd.lower()):
+            continue
+        score = {x.get("team_id"): x.get("score", 0) for x in (m.get("results") or [])}
+        w = next((t for t in teams if t.get("id") == m.get("winner_id")), None)
+        l = next((t for t in teams if t is not w), None)
+        if not w or not l:
+            continue
+        grand = "grand final" in rnd.lower()
+        event_name = short_comp(" ".join(x for x in [(m.get("league") or {}).get("name"),
+                                                     (m.get("serie") or {}).get("full_name")] if x))
+        title = (f"{short_team(w['name'])} win {event_name}!"
+                 if grand else f"{short_team(w['name'])} beat {short_team(l['name'])} "
+                               f"{dash(score.get(w['id'], 0), score.get(l['id'], 0))}")
+        out.append(Alert(
+            key=f"res-rl-{m['id']}", title=title,
+            lines=[f"{short_team(w['name'])} {dash(score.get(w['id'], 0), score.get(l['id'], 0))} "
+                   f"{short_team(l['name'])}" if grand else "",
+                   join(short_comp(" ".join(x for x in [(m.get('league') or {}).get('name'),
+                                                        (m.get('serie') or {}).get('full_name')] if x)), rnd)],
+            emoji="trophy" if grand else "red_car",
+            click="https://liquipedia.net/rocketleague/",
+        ))
+    return out

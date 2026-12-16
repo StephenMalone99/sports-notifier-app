@@ -3,7 +3,7 @@
 timezone: Europe/Dublin        # times on the dashboard and in alerts
 
 cs2:
-  tiers: [s]                   # PandaScore tiers to track. Add "a" for more events.
+  tiers: [s, a]                # PandaScore tiers to track (most big events are rated A)
   always_include:              # tracked whatever tier PandaScore gives them
     - Major
     - ESL Pro League
@@ -60,6 +60,15 @@ darts:
     - Stephen Bunting
     - Josh Rock
 
+rl:                            # Rocket League: RLCS Majors + World Championship (PandaScore, same key)
+  enabled: true
+  tiers: [s]
+  always_include: [major, world championship]
+  exclude: [qualifier, open, regional]
+  favourite_teams: {}          # e.g. {Team Vitality: [Vitality]} - their matches get reminders too
+  remind_minutes_before: 60    # finals (and your teams) get a ping before they start
+  match_days_ahead: 4
+
 f1:
   sessions: [Sprint Qualifying, Sprint, Qualifying, Race]   # add Practice 1/2/3 if wanted
   remind: [Sprint Qualifying, Qualifying, Sprint, Race]      # phone ping before these
@@ -72,10 +81,12 @@ results:                       # score alerts after games - set enabled: false f
   cs2_favourites: true
   f1: true                     # podium after the sprint and race
   darts: true                  # darts results (see darts.results_players)
+  rl: true                     # Rocket League finals (and your teams)
 
 notifications:
   daily_digest_time: "07:30"   # morning summary of today's events (local time)
   max_gap_minutes: 35          # warn if no check has run for this long (timer problem)
+  new_events: true             # ping when a new CS2 / Rocket League event is announced
   time_changes: true           # ping when your matches/sessions are delayed, moved or postponed
   time_change_minutes: 15      # ignore smaller shifts
   ntfy_server: https://ntfy.sh
@@ -84,3 +95,6 @@ dashboard:
   refresh_hours: 3             # how often the local page re-fetches data
   days_ahead: 90               # how far ahead to show
   f1_weekends: 4               # how many upcoming Grand Prix weekends to show
+
+ask:                           # send "today", "week", "results"... to <your topic>-ask in ntfy
+  enabled: true

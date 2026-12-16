@@ -25,7 +25,7 @@ from .format import (HIGH, LOW, NORMAL, Alert, dash, join, ordinal, short_comp,
 from .models import Event
 
 STATE = ROOT / "state" / "sent.json"
-ICON = {"cs2": "video_game", "darts": "dart", "liverpool": "soccer", "f1": "checkered_flag"}
+ICON = {"cs2": "video_game", "darts": "dart", "liverpool": "soccer", "f1": "checkered_flag", "rl": "red_car"}
 log = logging.getLogger("notifier")
 SLACK = timedelta(minutes=5)   # reminders go out lead..lead+5 min before (runs are every 10 min)
 
@@ -87,6 +87,12 @@ def send(cfg, alert: Alert, state: dict, sent: list, now) -> bool:
     if ok:
         state[alert.key] = now.isoformat()
         sent.append(alert.key)
+        if alert.key.startswith("res-"):
+            try:
+                from . import ask
+                ask.remember_result(alert, now)
+            except Exception as exc:
+                log.info("recap store skipped: %s", exc)
     return ok
 
 
@@ -151,6 +157,17 @@ def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) 
     for gp in dict.fromkeys(e.title.split(" - ")[0] for e in f1):
         mine = [e for e in f1 if e.title.startswith(gp)]
         sections.append([f"F1 · {short_comp(gp)}"] + [f"{t(e)}  {_tag(e, 'session:')}" for e in mine])
+
+    # Rocket League: events on, with finals and your teams' matches
+    rl_on = [e for e in events if e.sport == "rl" and e.all_day and on(e, day)]
+    if rl_on:
+        lines = [f"Rocket League · {short_comp(e.title)} ({_day_of(e, day, tz)})" for e in rl_on[:2]]
+        for m in sorted((m for m in events if m.sport == "rl" and "match" in m.tags
+                         and m.start.astimezone(tz).date() == day
+                         and ("fav" in m.tags or "final" in _tag(m, "round:").lower())),
+                        key=lambda m: m.start)[:4]:
+            lines.append(f"{t(m)}  {vs(m.title)}" + (f" · {_tag(m, 'round:')}" if _tag(m, "round:") else ""))
+        sections.append(lines)
 
     # Darts: today's event, plus your players' matches (and finals/semis)
     d_events = [e for e in events if e.sport == "darts" and "match" not in e.tags and on(e, day)]
@@ -222,6 +239,11 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
     sent = []
     sent += _timing(cfg, state, now, local)
 
+    # 0) Questions sent from your phone ("today", "week"...) and newly announced events
+    from . import ask
+    sent += ask.handle(cfg, events, state, now, tz, push)
+    sent += _new_events(cfg, events, state, now, tz)
+
     # 1a) Time changes and postponements (before reminders, so a moved match
     #     gets a fresh reminder for its new time)
     sent += _changes(cfg, events, state, now, tz)
@@ -260,6 +282,23 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
                 actions=[("Live timing", F1_TIMING)],
             ), state, sent, now)
 
+    # 1c1) Rocket League: your teams' matches and every final
+    rlc = cfg.get("rl", {})
+    lead = timedelta(minutes=rlc.get("remind_minutes_before", 60))
+    for e in events:
+        if e.sport != "rl" or "match" not in e.tags:
+            continue
+        rnd = _tag(e, "round:")
+        if not ("fav" in e.tags or "final" in rnd.lower()):
+            continue
+        if f"rl-{e.id}" not in state and now < e.start <= now + lead + SLACK:
+            bo = _tag(e, "bo:")
+            send(cfg, Alert(
+                key=f"rl-{e.id}", title=f"{e.title} · {e.start.astimezone(tz):%H:%M}",
+                lines=[join(short_comp(e.competition), rnd, f"Bo{bo}" if bo else "")],
+                emoji="red_car", click=e.url, priority=HIGH, actions=[("Watch", e.url)],
+            ), state, sent, now)
+
     # 1c2) Darts: a heads-up before each session (afternoon / evening) of a PDC event
     sent += _darts_sessions(cfg, events, state, now, tz)
 
@@ -282,6 +321,8 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
             jobs.append(("f1", lambda: results.f1(cfg, now, tz, events=events)))
         if rc.get("darts", True):
             jobs.append(("darts", lambda: results.darts(cfg, now, events)))
+        if rc.get("rl", True) and any(e.sport == "rl" for e in events):
+            jobs.append(("rl", lambda: results.rl(cfg, now, events)))
         for name, job in jobs:
             try:
                 for alert in job():
@@ -436,6 +477,36 @@ def _cs2_actions(e: Event) -> list:
         acts.append(("Watch", e.url))
     acts.append(("HLTV", "https://www.hltv.org/matches"))
     return acts
+
+
+def _new_events(cfg, events, state, now, tz) -> list:
+    """'New CS2 event: IEM Kraków · 28 Jan – 8 Feb' the first time a tracked
+    tournament appears. The very first run only records what's already known."""
+    if not cfg.get("notifications", {}).get("new_events", True):
+        return []
+    tracked = [e for e in events if e.all_day and e.sport in ("cs2", "rl") and e.start > now - timedelta(days=1)]
+    first_time = "newev-seeded" not in state
+    state["newev-seeded"] = now.isoformat()
+    sent = []
+    label = {"cs2": "CS2", "rl": "Rocket League"}
+    for e in sorted(tracked, key=lambda e: e.start):
+        key = f"newev-{e.id}"
+        if key in state:
+            state[key] = now.isoformat()          # keep it from expiring while the event is listed
+            continue
+        if first_time:
+            state[key] = now.isoformat()
+            continue
+        s, f = e.start.astimezone(tz), (e.end or e.start).astimezone(tz)
+        dates = f"{s:%d %b}" + (f" – {f:%d %b}" if f.date() != s.date() else "")
+        mine = e.detail.split("Your teams: ")[1] if "Your teams: " in e.detail else ""
+        send(cfg, Alert(
+            key=key, title=f"New {label[e.sport]} event: {short_comp(e.title)}",
+            lines=[join(dates, _tag(e, "tier-").upper() and f"Tier {_tag(e, 'tier-').upper()}"),
+                   f"Your teams: {mine}" if mine else ""],
+            emoji="sparkles", click=e.url, priority=HIGH if mine else LOW,
+        ), state, sent, now)
+    return sent
 
 
 PDC = "https://www.pdc.tv/"

@@ -8,7 +8,8 @@ Push notifications and a local dashboard for upcoming sports events.
 - **CS2:** top-tier tournaments and matches, plus selected teams at any event.
 - **Football:** fixtures for a chosen club, with TV listings and line-ups.
 - **Formula 1:** qualifying, sprint and race sessions.
-- **PDC darts:** major events, with match-ups on event days.
+- **PDC darts:** majors and European Tour events, with match-ups on event days.
+- **Rocket League:** RLCS Majors and the World Championship.
 
 **Notifications** (via [ntfy](https://ntfy.sh))
 - Daily summary
@@ -16,6 +17,8 @@ Push notifications and a local dashboard for upcoming sports events.
 - Delay, running-late and live alerts
 - Results (optional)
 - Health warnings
+- New-event announcements
+- Ask from your phone: send `today`, `tomorrow`, `week` or `results` to `<your topic>-ask`
 
 **Dashboard**
 - Upcoming schedule, filterable by sport
