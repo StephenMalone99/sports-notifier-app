@@ -64,7 +64,7 @@ def _tag(e, prefix):
     return next((t[len(prefix):] for t in e.tags if t.startswith(prefix)), "")
 
 
-def _line(e, tz, with_day=False):
+def _line(e, tz, with_day=False, players=()):
     """One schedule line for any event, e.g. '19:00  Spirit v M80 · Bo3'."""
     t = e.start.astimezone(tz)
     when = f"{t:%a %H:%M}" if with_day else f"{t:%H:%M}"
@@ -74,22 +74,28 @@ def _line(e, tz, with_day=False):
     if e.sport == "darts" and "match" in e.tags:
         pair = " v ".join(surname(x) for x in e.title.split(" vs "))
         rnd = short_round(_tag(e, "round:"))
-        return f"{when}  {pair}" + (f" · {rnd}" if rnd else "")
-    if e.sport == "liverpool":
-        return f"{when}  {vs} · {short_comp(e.competition)}"
+        mine = any(p in e.title.lower() for p in players)
+        return f"{when}  {'★ ' if mine else ''}{pair}" + (f" · {rnd}" if rnd else "")
+    if e.sport in ("liverpool", "football"):
+        return f"{when}  {'★ ' if e.sport == 'liverpool' else ''}{vs} · {short_comp(e.competition)}"
     if e.sport == "rl":
         return f"{when}  RL {vs}" + (f" · {_tag(e, 'round:')}" if _tag(e, "round:") else "")
     bo = _tag(e, "bo:")
-    return f"{when}  {vs}" + (f" · Bo{bo}" if bo else "")
+    return f"{when}  {'★ ' if 'fav' in e.tags else ''}{vs}" + (f" · Bo{bo}" if bo else "")
 
 
-def _mine(e, players):
-    """Events worth listing: your teams, Liverpool, F1, your darts players, finals."""
+def _mine(e, players, full=False):
+    """Events worth listing: your teams, Liverpool, F1, your darts players, finals.
+    full=True (today / tomorrow) also lists every match at your teams' CS2 events,
+    every darts match-up and every Premier League / Champions League game."""
     if e.all_day:
         return False
     if e.sport in ("liverpool", "f1"):
         return True
     if "fav" in e.tags:
+        return True
+    if full and ("favevent" in e.tags or e.sport == "football"
+                 or (e.sport == "darts" and "match" in e.tags)):
         return True
     if e.sport == "darts" and "match" in e.tags:
         return any(p in e.title.lower() for p in players) or "final" in _tag(e, "round:").lower()
@@ -98,10 +104,10 @@ def _mine(e, players):
     return False
 
 
-def _schedule(events, start, end, tz, players, with_day=False, limit=12):
-    picks = sorted((e for e in events if start <= e.start < end and _mine(e, players)),
+def _schedule(events, start, end, tz, players, with_day=False, limit=12, full=False):
+    picks = sorted((e for e in events if start <= e.start < end and _mine(e, players, full)),
                    key=lambda e: e.start)
-    lines = [_line(e, tz, with_day) for e in picks[:limit]]
+    lines = [_line(e, tz, with_day, players) for e in picks[:limit]]
     if len(picks) > limit:
         lines.append(f"…and {len(picks) - limit} more")
     return lines
@@ -126,7 +132,7 @@ def answer(cmd, cfg, events, now, tz):
         return "Results · last 24h", body or "No results in the last 24 hours."
     if cmd == "today":
         done = [f"✓ {r['title']}" for r in _results_since(midnight)]
-        coming = _schedule(events, now, midnight + timedelta(days=1), tz, players)
+        coming = _schedule(events, now, midnight + timedelta(days=1), tz, players, limit=30, full=True)
         on = [short_comp(e.title) for e in _events_on(events, now, midnight + timedelta(days=1))]
         parts = []
         if done:
@@ -138,7 +144,7 @@ def answer(cmd, cfg, events, now, tz):
         return f"Today · {local:%a %d %b}", "\n\n".join(parts) or "Nothing on today."
     if cmd == "tomorrow":
         s, e = midnight + timedelta(days=1), midnight + timedelta(days=2)
-        lines = _schedule(events, s, e, tz, players)
+        lines = _schedule(events, s, e, tz, players, limit=30, full=True)
         on = [short_comp(x.title) for x in _events_on(events, s, e)]
         body = "\n".join(lines) + (("\n\n" if lines else "") + "On: " + ", ".join(on[:5]) if on else "")
         return f"Tomorrow · {s:%a %d %b}", body or "Nothing on tomorrow."
@@ -176,6 +182,8 @@ def handle(cfg, events, state, now, tz, push) -> list:
         word = (m.get("message") or "").strip().lower().split(" ")[0] if m.get("message") else ""
         cmd = COMMANDS.get(word, "unknown")
         title, body = answer(cmd, cfg, events, now, tz)
+        if len(body.encode()) > 3800:
+            body = body.encode()[:3700].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n…more on the dashboard"
         from .notify import ask_buttons
         more = [c for c in ("today", "week", "results") if c != cmd]
         if push(cfg, title, body, tags="speech_balloon", priority="default",

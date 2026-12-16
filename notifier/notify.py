@@ -213,7 +213,7 @@ def _day_of(e: Event, day, tz) -> str:
     return f"day {(day - first).days + 1} of {total}" if total > 1 else "one day"
 
 
-def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) -> str | None:
+def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 70) -> str | None:
     """Morning summary for `day`: one line per item, only sections with something on."""
 
     def on(e, d):
@@ -225,31 +225,41 @@ def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) 
     vs = lambda title: title.replace(" vs ", " v ")
     sections = []
 
-    # CS2: your teams' matches, then which tracked events are running
-    favs = sorted([e for e in events if "fav" in e.tags and "match" in e.tags and on(e, day)
-                   and e.start.astimezone(tz).date() == day], key=lambda e: e.start)
-    events_on = [e for e in events if e.sport == "cs2" and e.all_day and on(e, day)]
-    if favs or events_on:
-        lines = ["CS2"]
-        for e in favs:
-            bo = _tag(e, "bo:")
-            lines.append(f"{t(e)}  {vs(e.title)}" + (f" · Bo{bo}" if bo else ""))
-        if events_on:
-            def count(ev):
-                sid = _tag(ev, "serie-")
-                n = sum(1 for m in events if "match" in m.tags and _tag(m, "serie-") == sid
-                        and m.start.astimezone(tz).date() == day)
-                return f" · {n} matches" if n else ""
-            lines.append("On: " + ", ".join(f"{short_comp(e.title)} ({_day_of(e, day, tz)}){count(e)}"
-                                            for e in events_on[:3]))
-        sections.append(lines)
+    star = lambda e: "★ " if "fav" in e.tags else ""
 
-    # Liverpool
-    lfc = [e for e in events if e.sport == "liverpool" and on(e, day)]
-    if lfc:
-        sections.append(["Liverpool"] + [
-            f"{t(e)}  {vs(e.title)} · " + join(short_comp(e.competition), _tag(e, "tv:"))
-            for e in lfc])
+    # CS2: every match today at the events your teams are playing in (★ = your team)
+    today_cs = sorted([e for e in events if e.sport == "cs2" and "match" in e.tags
+                       and ("fav" in e.tags or "favevent" in e.tags)
+                       and e.start.astimezone(tz).date() == day], key=lambda e: e.start)
+    shown_series = set()
+    for sid in dict.fromkeys(_tag(e, "serie-") for e in today_cs):
+        ms = [e for e in today_cs if _tag(e, "serie-") == sid]
+        shown_series.add(sid)
+        lines = [f"CS2 · {short_comp(ms[0].competition)}"]
+        for e in ms[:12]:
+            bo = _tag(e, "bo:")
+            lines.append(f"{t(e)}  {star(e)}{vs(e.title)}" + (f" · Bo{bo}" if bo else ""))
+        if len(ms) > 12:
+            lines.append(f"…and {len(ms) - 12} more")
+        sections.append(lines)
+    # other tracked events running today (no team of yours there): one line
+    others = [e for e in events if e.sport == "cs2" and e.all_day and on(e, day)
+              and _tag(e, "serie-") not in shown_series]
+    if others:
+        sections.append(["CS2 also on: " + ", ".join(
+            f"{short_comp(e.title)} ({_day_of(e, day, tz)})" for e in others[:4])])
+
+    # Football: every Premier League and Champions League game today (★ = Liverpool)
+    games = sorted([e for e in events if e.sport in ("football", "liverpool") and on(e, day)
+                    and "postponed" not in e.tags], key=lambda e: e.start)
+    for comp in dict.fromkeys(short_comp(e.competition) for e in games):
+        ms = [e for e in games if short_comp(e.competition) == comp]
+        lines = [comp]
+        for e in ms[:12]:
+            lfc = e.sport == "liverpool"
+            lines.append(f"{t(e)}  {'★ ' if lfc else ''}{vs(e.title)}"
+                         + (f" · {_tag(e, 'tv:')}" if lfc and _tag(e, "tv:") else ""))
+        sections.append(lines)
 
     # F1: today's sessions under the Grand Prix name
     f1 = [e for e in events if e.sport == "f1" and on(e, day)]
@@ -268,22 +278,24 @@ def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) 
             lines.append(f"{t(m)}  {vs(m.title)}" + (f" · {_tag(m, 'round:')}" if _tag(m, "round:") else ""))
         sections.append(lines)
 
-    # Darts: today's event, plus your players' matches (and finals/semis)
+    # Darts: every match-up today at the PDC event(s) (★ = one of your players)
     d_events = [e for e in events if e.sport == "darts" and "match" not in e.tags and on(e, day)]
     if d_events:
         surnames = [p.split()[-1].lower() for p in players]
-        picks = [m for m in events if m.sport == "darts" and "match" in m.tags and on(m, day)
-                 and (any(s in m.title.lower() for s in surnames)
-                      or any(w in _tag(m, "round:").lower() for w in ("final", "semi")))]
+        today_d = sorted([m for m in events if m.sport == "darts" and "match" in m.tags
+                          and m.start.astimezone(tz).date() == day], key=lambda m: m.start)
         for e in d_events:
             head = (f"Darts · {short_comp(e.title)} ({_day_of(e, day, tz)})" if e.all_day
                     else f"Darts · {short_comp(e.title.replace(' - ', ' · '))} · {t(e)}")
             lines = [head]
-            for m in sorted(picks, key=lambda m: m.start)[:6]:
+            for m in today_d[:16]:
                 rnd = short_round(_tag(m, "round:"))
                 pair = " v ".join(surname(x) for x in m.title.split(" vs "))
-                lines.append(f"{t(m)}  {pair}" + (f" · {rnd}" if rnd else ""))
-            picks = []                         # list them once, under the first event
+                mine = any(sn in m.title.lower() for sn in surnames)
+                lines.append(f"{t(m)}  {'★ ' if mine else ''}{pair}" + (f" · {rnd}" if rnd else ""))
+            if len(today_d) > 16:
+                lines.append(f"…and {len(today_d) - 16} more")
+            today_d = []                       # list them once, under the first event
             sections.append(lines)
 
     if not sections:
@@ -309,10 +321,13 @@ def build_digest(events: list[Event], day, tz, players=(), max_lines: int = 18) 
         lines += sec + [""]
     if soon:
         lines.append("Tomorrow: " + " · ".join(soon[:5]))
-    lines = [l for l in lines][:max_lines]
+    lines = lines[:max_lines]
     while lines and not lines[-1]:
         lines.pop()
-    return "\n".join(lines)
+    body = "\n".join(lines)
+    if len(body.encode()) > 3800:                # ntfy's limit is 4096 bytes per message
+        body = body.encode()[:3700].decode("utf-8", "ignore").rsplit("\n", 1)[0] + "\n…full list on the dashboard"
+    return body
 
 
 def run(now: datetime | None = None, events: list[Event] | None = None):

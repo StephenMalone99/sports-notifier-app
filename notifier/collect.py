@@ -7,11 +7,11 @@ from pathlib import Path
 import yaml
 
 from .models import Event
-from .sources import cs2, darts, f1, liverpool, rl
+from .sources import cs2, darts, f1, football, liverpool, rl
 
 ROOT = Path(__file__).resolve().parents[1]
 CACHE = ROOT / "data" / "events.json"
-SOURCES = {"cs2": cs2, "darts": darts, "liverpool": liverpool, "f1": f1, "rl": rl}
+SOURCES = {"cs2": cs2, "darts": darts, "liverpool": liverpool, "football": football, "f1": f1, "rl": rl}
 
 log = logging.getLogger("notifier")
 

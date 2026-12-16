@@ -69,6 +69,12 @@ rl:                            # Rocket League: RLCS Majors + World Championship
   remind_minutes_before: 60    # finals (and your teams) get a ping before they start
   match_days_ahead: 4
 
+football:                      # every Premier League + Champions League game (morning summary, dashboard, "today")
+  enabled: true
+  competitions: [PL, CL]
+  days_ahead: 7
+  refresh_minutes: 60
+
 f1:
   sessions: [Sprint Qualifying, Sprint, Qualifying, Race]   # add Practice 1/2/3 if wanted
   remind: [Sprint Qualifying, Qualifying, Sprint, Race]      # phone ping before these
