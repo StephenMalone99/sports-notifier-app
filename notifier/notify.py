@@ -456,7 +456,7 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
         body = build_digest(events, local.date(), tz,
                             players=cfg.get("darts", {}).get("results_players", []))
         if body:
-            if push(cfg, f"Today · {local:%a %d %b}", body, tags="calendar", priority=LOW,
+            if push(cfg, f"Today · {local:%a %d %b}", body, tags="calendar", priority=NORMAL,
                     actions=ask_buttons(cfg, "week", "results")):
                 sent.append(digest_key)
         state[digest_key] = now.isoformat()  # mark done even if nothing was on
