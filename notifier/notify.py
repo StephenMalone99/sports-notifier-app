@@ -202,6 +202,45 @@ def _digest_time(cfg) -> tuple[int, int]:
     return int(h), int(m or 0)
 
 
+def _repeat_time(cfg, day) -> tuple[int, int] | None:
+    """When to send the day's games again (later at weekends), or None if switched off."""
+    nc = cfg.get("notifications", {})
+    t = nc.get("daily_repeat_time_weekend" if day.weekday() >= 5 else "daily_repeat_time")
+    if not t:
+        return None
+    h, _, m = str(t).partition(":")
+    return int(h), int(m or 0)
+
+
+def _digest_repeat(cfg, events, state, now, local, tz) -> list:
+    """The day's remaining games once more, later in the morning, so they're at the
+    top of the lock screen after waking up rather than under the overnight alerts."""
+    at = _repeat_time(cfg, local.date())
+    key = f"digest2-{local.date().isoformat()}"
+    if not at or key in state:
+        return []
+    late = (local.hour * 60 + local.minute) - (at[0] * 60 + at[1])
+    if not 0 <= late <= 180:                 # not yet, or too late in the day to be useful
+        return []
+    first = state.get(f"digest-{local.date().isoformat()}")
+    if first and now - datetime.fromisoformat(first) < timedelta(minutes=45):
+        state[key] = now.isoformat()         # the summary itself was late and only just went out
+        return []
+    left = [e for e in events if e.all_day or e.start > now]
+    body = build_digest(left, local.date(), tz,
+                        players=cfg.get("darts", {}).get("results_players", []))
+    today = (body or "").split("\nTomorrow: ")[0]
+    if not re.search(r"^\d\d:\d\d  ", today, flags=re.M):   # no games left today
+        state[key] = now.isoformat()
+        return []
+    # its own tag (not "calendar"), so a phone shortcut can still fetch just the 07:30 summary
+    if push(cfg, f"Still to come today · {local:%a %d %b}", body, tags="sunny", priority=HIGH,
+            actions=ask_buttons(cfg, "week", "results")):
+        state[key] = now.isoformat()
+        return [key]
+    return []                                # send failed: the next run tries again
+
+
 def _tag(e: Event, prefix: str) -> str:
     return next((x[len(prefix):] for x in e.tags if x.startswith(prefix)), "")
 
@@ -460,6 +499,9 @@ def run(now: datetime | None = None, events: list[Event] | None = None):
                     actions=ask_buttons(cfg, "week", "results")):
                 sent.append(digest_key)
         state[digest_key] = now.isoformat()  # mark done even if nothing was on
+
+    # 2a) The same games again later in the morning
+    sent += _digest_repeat(cfg, events, state, now, local, tz)
 
     _save_state(state)
 

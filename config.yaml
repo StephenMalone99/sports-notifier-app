@@ -91,6 +91,8 @@ results:                       # score alerts after games - set enabled: false f
 
 notifications:
   daily_digest_time: "07:30"   # morning summary of today's events (local time)
+  daily_repeat_time: "09:00"          # the day's games again, to land after you're up ("" = off)
+  daily_repeat_time_weekend: "10:00"  # same, Saturday and Sunday
   max_gap_minutes: 35          # warn if no check has run for this long (timer problem)
   schedule_hours: 12           # reminders are handed to ntfy this far ahead, so they land on time
   new_events: true             # ping when a new CS2 / Rocket League event is announced
